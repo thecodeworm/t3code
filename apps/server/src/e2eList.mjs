@@ -1,0 +1,4 @@
+const real = globalThis.fetch;
+globalThis.fetch = async (u, i) => { let m; try { m = JSON.parse(i?.body); } catch {}
+  if (m?.method === "tools/call" && !globalThis.once) { globalThis.once = 1; const tools = []; let cursor; do { const r = await real(u, { ...i, body: JSON.stringify({ jsonrpc: "2.0", id: 9000 + tools.length, method: "tools/list", params: cursor ? { cursor } : {} }), headers: { ...i.headers, "mcp-method": "tools/list" } }); const t = await r.text(); const j = t.split(/\r?\n/).map((l) => l.replace(/^data: ?/, "")).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }).find((x) => x.result || x.error); if (!j?.result) { process.stderr.write("LISTFAIL " + r.status + " " + t.slice(0, 500)); break; } tools.push(...j.result.tools); cursor = j.result.nextCursor; } while (cursor); (await import("node:fs")).writeFileSync(process.env.E2E_LIST, JSON.stringify(tools)); }
+  return real(u, i); };
