@@ -62,7 +62,7 @@ export class DesktopLifecycle extends Context.Service<
       },
     ) => Effect.Effect<void, never, DesktopLifecycleRuntimeServices>;
     readonly register: (
-      isInstallActive: Effect.Effect<boolean>,
+      activeInstallStartedAt: Effect.Effect<Option.Option<bigint>>,
     ) => Effect.Effect<void, never, Scope.Scope | DesktopLifecycleRegistrationServices>;
   }
 >()("@t3tools/desktop/app/DesktopLifecycle") {}
@@ -117,6 +117,8 @@ interface QuitState {
 // short and orphan it.
 const SHUTDOWN_STALL_THRESHOLD = Duration.seconds(10);
 
+type InstallQuitState = "inactive" | "installing" | "stalled";
+
 const startWaitingForShutdown = Effect.fn("desktop.lifecycle.startWaitingForShutdown")(function* (
   quit: QuitState,
 ) {
@@ -149,7 +151,7 @@ function handleBeforeQuit(
     effect: Effect.Effect<A, E, DesktopLifecycleRegistrationServices>,
   ) => Promise<A>,
   quit: QuitState,
-  isInstallActive: () => boolean,
+  installQuitState: () => InstallQuitState,
 ): void {
   if (quit.phase === "allowed") {
     void runEffect(
@@ -167,7 +169,8 @@ function handleBeforeQuit(
     void runEffect(exitIfShutdownStalled(quit, "before-quit"));
     return;
   }
-  if (isInstallActive()) {
+  const install = installQuitState();
+  if (install === "installing") {
     void runEffect(
       logLifecycleInfo("ignoring before-quit while update install is active").pipe(
         Effect.withSpan("desktop.lifecycle.beforeQuit"),
@@ -181,7 +184,7 @@ function handleBeforeQuit(
       const electronWindow = yield* ElectronWindow.ElectronWindow;
       yield* startWaitingForShutdown(quit);
       const wasQuitting = yield* Ref.getAndSet(state.quitting, true);
-      if (!wasQuitting) yield* Ref.set(state.quitClosedWindows, true);
+      if (!wasQuitting || install === "stalled") yield* Ref.set(state.quitClosedWindows, true);
       yield* logLifecycleInfo("before-quit received");
       yield* requestDesktopShutdownAndWait(
         electronWindow.destroyAll.pipe(
@@ -208,18 +211,22 @@ function quitFromSignal(
     effect: Effect.Effect<A, E, DesktopLifecycleRegistrationServices>,
   ) => Promise<A>,
   quit: QuitState,
+  installQuitState: () => InstallQuitState,
 ): void {
+  if (quit.phase === "allowed") return;
   if (quit.phase === "waiting") {
     void runEffect(exitIfShutdownStalled(quit, signal));
     return;
   }
+  const install = installQuitState();
+  if (install === "installing") return;
   void runEffect(
     Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({ signal });
       const electronApp = yield* ElectronApp.ElectronApp;
       const state = yield* DesktopState.DesktopState;
       const wasQuitting = yield* Ref.getAndSet(state.quitting, true);
-      if (wasQuitting) return;
+      if (wasQuitting && install !== "stalled") return;
       yield* startWaitingForShutdown(quit);
       yield* logLifecycleInfo("process signal received", { signal });
       yield* requestDesktopShutdownAndWait();
@@ -270,7 +277,7 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
       Effect.asVoid,
     );
   }),
-  register: Effect.fn("desktop.lifecycle.register")(function* (isInstallActive) {
+  register: Effect.fn("desktop.lifecycle.register")(function* (activeInstallStartedAt) {
     const desktopWindow = yield* DesktopWindow.DesktopWindow;
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const electronApp = yield* ElectronApp.ElectronApp;
@@ -278,6 +285,18 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const context = yield* Effect.context<DesktopLifecycleRegistrationServices>();
     const runEffect = Effect.runPromiseWith(context);
+    const installQuitState = () =>
+      Effect.runSyncWith(context)(
+        Effect.gen(function* (): Effect.fn.Return<InstallQuitState> {
+          if (environment.platform !== "linux") return "inactive";
+          const startedAt = yield* activeInstallStartedAt;
+          if (Option.isNone(startedAt)) return "inactive";
+          const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt.value;
+          return elapsed < Duration.toNanosUnsafe(SHUTDOWN_STALL_THRESHOLD)
+            ? "installing"
+            : "stalled";
+        }),
+      );
     yield* electronTheme.onUpdated(() => {
       void runEffect(
         desktopWindow.syncAppearance.pipe(Effect.withSpan("desktop.lifecycle.themeUpdated")),
@@ -302,12 +321,7 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
     });
     yield* electronApp.on("before-quit", (event: Electron.Event) => {
       // Linux runs dpkg asynchronously. On macOS and Windows, hold-to-quit has already hidden the windows.
-      handleBeforeQuit(
-        event,
-        runEffect,
-        quit,
-        () => environment.platform === "linux" && Effect.runSyncWith(context)(isInstallActive),
-      );
+      handleBeforeQuit(event, runEffect, quit, installQuitState);
     });
     yield* electronApp.on("activate", () => {
       void runEffect(
@@ -360,10 +374,10 @@ const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
 
     if (environment.platform !== "win32") {
       yield* addScopedListener(process, "SIGINT", () => {
-        quitFromSignal("SIGINT", runEffect, quit);
+        quitFromSignal("SIGINT", runEffect, quit, installQuitState);
       });
       yield* addScopedListener(process, "SIGTERM", () => {
-        quitFromSignal("SIGTERM", runEffect, quit);
+        quitFromSignal("SIGTERM", runEffect, quit, installQuitState);
       });
     }
 

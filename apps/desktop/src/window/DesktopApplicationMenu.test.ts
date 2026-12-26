@@ -84,6 +84,7 @@ const layerDesktopUpdates = ({ updates }: MenuServices) =>
     getState: Effect.die("unexpected getState"),
     isActionActive: Effect.succeed(false),
     isInstallActive: Effect.succeed(false),
+    activeInstallStartedAt: Effect.succeedNone,
     subscribe: Effect.die("unexpected subscribe"),
     emitState: Effect.void,
     disabledReason: Effect.succeedNone,

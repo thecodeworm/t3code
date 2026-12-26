@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts/ipc";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -223,6 +224,7 @@ export class DesktopUpdates extends Context.Service<
     readonly getState: Effect.Effect<DesktopUpdateState>;
     readonly isActionActive: Effect.Effect<boolean>;
     readonly isInstallActive: Effect.Effect<boolean>;
+    readonly activeInstallStartedAt: Effect.Effect<Option.Option<bigint>>;
     readonly subscribe: Effect.Effect<
       {
         readonly latest: DesktopUpdateState;
@@ -439,6 +441,7 @@ export const make = Effect.gen(function* () {
   const mockUpdates = config.mockUpdates && policy.message === null;
 
   const activeUpdateActionRef = yield* Ref.make<Option.Option<UpdateAction>>(Option.none());
+  const installStartedAt = yield* Ref.make(0n);
   const installRunningBackendsRef = yield* Ref.make<
     ReadonlyArray<DesktopBackendPool.DesktopBackendInstance>
   >([]);
@@ -593,6 +596,9 @@ export const make = Effect.gen(function* () {
     resolveDisabledReason.pipe(Effect.map(Option.orElse(() => channelBlockedReason(channel))));
 
   const activeUpdateAction = Ref.get(activeUpdateActionRef);
+  const isInstallActive = activeUpdateAction.pipe(
+    Effect.map((action) => Option.isSome(action) && action.value === "install"),
+  );
 
   const tryStartUpdateAction = (action: UpdateAction): Effect.Effect<boolean> =>
     Ref.modify(activeUpdateActionRef, (activeAction) =>
@@ -1104,9 +1110,10 @@ export const make = Effect.gen(function* () {
               (state.status === "error" &&
                 (state.errorContext === null || state.errorContext === "install"));
             if (!hasInstallableDownload) return "refused" as const;
-            return (yield* tryStartUpdateAction("install"))
-              ? ("admitted" as const)
-              : ("refused" as const);
+            const now = yield* Clock.monotonicTimeNanos;
+            if (!(yield* tryStartUpdateAction("install"))) return "refused" as const;
+            yield* Ref.set(installStartedAt, now);
+            return "admitted" as const;
           }),
         );
         if (admission === "refused") {
@@ -1572,8 +1579,11 @@ export const make = Effect.gen(function* () {
   return DesktopUpdates.of({
     getState: Ref.get(updateStateRef),
     isActionActive: activeUpdateAction.pipe(Effect.map(Option.isSome)),
-    isInstallActive: activeUpdateAction.pipe(
-      Effect.map((action) => Option.isSome(action) && action.value === "install"),
+    isInstallActive,
+    activeInstallStartedAt: isInstallActive.pipe(
+      Effect.flatMap((active) =>
+        active ? Ref.get(installStartedAt).pipe(Effect.asSome) : Effect.succeedNone,
+      ),
     ),
     subscribe: stateMutex.withPermits(1)(
       Effect.gen(function* () {
