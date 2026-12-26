@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -140,7 +141,7 @@ describe("DesktopLifecycle", () => {
       return Effect.scoped(
         Effect.gen(function* () {
           const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
-          yield* lifecycle.register(Effect.succeed(true));
+          yield* lifecycle.register(Clock.monotonicTimeNanos.pipe(Effect.asSome));
 
           appListeners.get("before-quit-for-update")?.();
           yield* Effect.yieldNow;
@@ -167,7 +168,7 @@ describe("DesktopLifecycle", () => {
     },
   );
 
-  it.effect("destroys windows before waiting for backend shutdown", () =>
+  it.effect.each(["completed", "stalled"])("quits in order when an install has %s", (install) =>
     Effect.gen(function* () {
       const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
       const shutdownRequested = yield* Deferred.make<void>();
@@ -214,22 +215,41 @@ describe("DesktopLifecycle", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
-          const installing = yield* Ref.make(true);
+          const installing = yield* Ref.make(Option.some(yield* Clock.monotonicTimeNanos));
           yield* lifecycle.register(Ref.get(installing));
 
           const event = { preventDefault: () => events.push("prevent") };
           appListeners.get("before-quit")?.(event);
           assert.deepEqual(events, ["prevent"]);
 
-          yield* Ref.set(installing, false);
+          if (install === "completed") {
+            yield* Ref.set(installing, Option.none());
+          } else {
+            const state = yield* DesktopState.DesktopState;
+            yield* Ref.set(state.quitting, true);
+            yield* TestClock.adjust("9999 millis");
+            appListeners.get("before-quit")?.(event);
+            assert.isFalse(yield* Deferred.isDone(shutdownRequested));
+            yield* TestClock.adjust("1 millis");
+          }
           appListeners.get("before-quit")?.(event);
 
-          yield* Deferred.await(shutdownRequested);
+          assert.isTrue(
+            yield* Deferred.isDone(shutdownRequested),
+            "Quit must start an orderly shutdown",
+          );
           const beforeCleanup = [...events];
           yield* Deferred.succeed(allowShutdown, undefined);
           yield* Deferred.await(quitRequested);
 
-          assert.deepEqual(beforeCleanup, ["prevent", "prevent", "flush", "destroy", "request"]);
+          assert.deepEqual(beforeCleanup, [
+            "prevent",
+            ...(install === "stalled" ? ["prevent"] : []),
+            "prevent",
+            "flush",
+            "destroy",
+            "request",
+          ]);
           assert.isTrue(yield* Ref.get((yield* DesktopState.DesktopState).quitClosedWindows));
           assert.deepEqual(events, [...beforeCleanup, "quit"]);
         }),
@@ -307,7 +327,7 @@ describe("DesktopLifecycle", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
-          yield* lifecycle.register(Effect.succeed(true));
+          yield* lifecycle.register(Clock.monotonicTimeNanos.pipe(Effect.asSome));
 
           let prevented = 0;
           const event = {
